@@ -2,7 +2,7 @@
 #
 # Two-phase fallback resolver:
 #   cpm_declare_package(KEY .. PACKAGE .. OPTIONS .. ALIASES .. PRE .. POST ..)
-#   cpm_declare_fallback(KEY .. TIER git|tar|loc WHEN .. GIT .. TAG .. URL .. HASH .. OPTIONS ..)
+#   cpm_declare_fallback(KEY .. TIER loc|tar|git WHEN .. GIT .. TAG .. URL .. HASH .. OPTIONS ..)
 #   cpm_resolve_fallback(<key>)  -> sets <PACKAGE>_FOUND, called from Find<Package>.cmake
 include_guard(GLOBAL)
 
@@ -74,6 +74,75 @@ function(cpm_declare_fallback)
   set_property(GLOBAL PROPERTY "CPM_FB_${ARG_KEY}_N" "${_n}")
 endfunction()
 
+# ---- git submodules + Git LFS -------------------------------------------------
+# FetchContent updates every submodule of a git source by itself (CMake >= 3.16);
+# the git tier also asks for GIT_SUBMODULES_ALL, so the intent is written down.
+# Git LFS is a different matter: CMake never runs `git lfs`. The files stay
+# pointer stubs unless the lfs filter is configured on the machine. cpm_git_lfs()
+# looks whether the source tree (or one of its submodules) tracks lfs files and
+# pulls them when it does. Sources that are not git clones (archives) are left
+# alone: an archive holds real files, there is nothing to pull.
+set(CPM_GIT_LFS ON CACHE BOOL "cpm: pull Git LFS files of git sources that track them")
+
+function(cpm_git_lfs src_dir)
+  if(NOT CPM_GIT_LFS)
+    return()
+  endif()
+  if(NOT EXISTS "${src_dir}/.git")
+    return()
+  endif()
+
+  # does the tree need lfs at all? (the clone itself and every submodule)
+  set(_need FALSE)
+  if(EXISTS "${src_dir}/.gitattributes")
+    file(STRINGS "${src_dir}/.gitattributes" _lfs_lines REGEX "filter[ \t]*=[ \t]*lfs")
+    if(_lfs_lines)
+      set(_need TRUE)
+    endif()
+  endif()
+  if(NOT _need)
+    execute_process(
+        COMMAND git -C "${src_dir}" submodule foreach --quiet --recursive
+                "git grep -q 'filter=lfs' -- .gitattributes && echo CPM_LFS_NEEDED"
+        RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_QUIET)
+    string(STRIP "${_out}" _out)
+    string(FIND "${_out}" "CPM_LFS_NEEDED" _pos)
+    if(NOT _pos EQUAL -1)
+      set(_need TRUE)
+    endif()
+  endif()
+  if(NOT _need)
+    return()
+  endif()
+
+  execute_process(COMMAND git lfs version RESULT_VARIABLE _rv OUTPUT_QUIET ERROR_QUIET)
+  if(NOT _rv EQUAL 0)
+    get_filename_component(_name "${src_dir}" NAME)
+    message(FATAL_ERROR
+        "cpm: ${_name} keeps its files in Git LFS, but `git lfs` is not available.\n"
+        "Install git-lfs (https://git-lfs.com) and configure the build again.")
+  endif()
+
+  message(STATUS "cpm: Git LFS files of ${src_dir}: pulling")
+  # install --local registers the lfs filter for this clone only: nothing in the
+  # user's global git config is touched, and the smudge works on this tree.
+  execute_process(COMMAND git -C "${src_dir}" lfs install --local
+                  RESULT_VARIABLE _rv OUTPUT_QUIET ERROR_QUIET)
+  execute_process(COMMAND git -C "${src_dir}" lfs pull
+                  RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _out)
+  if(NOT _rv EQUAL 0)
+    message(FATAL_ERROR "cpm: `git lfs pull` failed in ${src_dir}:\n${_out}")
+  endif()
+  # submodules that track lfs files themselves
+  execute_process(
+      COMMAND git -C "${src_dir}" submodule foreach --quiet --recursive
+              "if git grep -q 'filter=lfs' -- .gitattributes; then git lfs install --local && git lfs pull; fi"
+      RESULT_VARIABLE _rv OUTPUT_VARIABLE _out ERROR_VARIABLE _out)
+  if(NOT _rv EQUAL 0)
+    message(FATAL_ERROR "cpm: `git lfs pull` failed in a submodule of ${src_dir}:\n${_out}")
+  endif()
+endfunction()
+
 # ---- resolve: called from Find<Package>.cmake ------------------------------
 function(cpm_resolve_fallback key)
   get_property(_pkg     GLOBAL PROPERTY "CPM_PKG_NAME_${key}")
@@ -121,6 +190,11 @@ function(cpm_resolve_fallback key)
         if(_rv EQUAL 0)
           message(STATUS "cpm/fallback[${_pkg}] git: ${_git} @ ${_tag}")
           list(APPEND _args GIT_REPOSITORY "${_git}" GIT_TAG "${_tag}")
+          # every submodule of the source is updated along with the clone
+          # (the default of FetchContent, written down so it stays that way)
+          if(CMake_VERSION VERSION_GREATER_EQUAL 3.27)
+            list(APPEND _args GIT_SUBMODULES_ALL TRUE)
+          endif()
           set(_try TRUE)
         endif()
       elseif(_tier STREQUAL "tar")
@@ -160,6 +234,11 @@ function(cpm_resolve_fallback key)
           set(_cpm_src "${${_pkg}_SOURCE_DIR}")
         endif()
         set("${_pkg}_SOURCE_DIR" "${_cpm_src}")
+        # visible to the caller of find_package() as well
+        set("${_pkg}_SOURCE_DIR" "${_cpm_src}" PARENT_SCOPE)
+        if(_tier STREQUAL "git")
+          cpm_git_lfs("${_cpm_src}")
+        endif()
         set(_ok TRUE)
         break()
       endif()
